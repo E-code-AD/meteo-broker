@@ -46,3 +46,21 @@
 -------------------------------------------------------------------------------->8
 [2025-09-14T05:02:44.489599010Z][docker-desktop.ipc] e8e94b64-docker-desktop-cli -> <HOME>/.docker/desktop/backend.sock BackendAPI
 [2025-09-14T05:02:44.490421416Z][docker-desktop.ipc] ae7de1f8-docker-desktop-cli -> <HOME>/.docker/desktop/docker-api-proxy-control.sock proxyControl
+-------------------------------------------------------------------------------->8
+[2025-09-17T06:59:49.351991589Z][docker-desktop.ipc] 39889503-docker-desktop-cli -> <HOME>/.docker/desktop/backend.sock BackendAPI
+[2025-09-17T06:59:49.384616371Z][docker-desktop.ipc] d8a3718e-docker-desktop-cli -> <HOME>/.docker/desktop/docker-api-proxy-control.sock proxyControl
+-------------------------------------------------------------------------------->8
+[2025-09-19T07:04:39.830039314Z][docker-desktop.ipc] e4754bdf-docker-desktop-cli -> <HOME>/.docker/desktop/backend.sock BackendAPI
+[2025-09-19T07:04:39.836709989Z][docker-desktop.ipc] bac667e0-docker-desktop-cli -> <HOME>/.docker/desktop/docker-api-proxy-control.sock proxyControl
+-------------------------------------------------------------------------------->8
+[2025-09-19T07:13:02.588904434Z][docker-desktop.ipc] 7f4b3dc7-docker-desktop-cli -> <HOME>/.docker/desktop/backend.sock BackendAPI
+[2025-09-19T07:13:02.589765641Z][docker-desktop.ipc] cebbbb12-docker-desktop-cli -> <HOME>/.docker/desktop/docker-api-proxy-control.sock proxyControl
+-------------------------------------------------------------------------------->8
+[2025-09-20T06:16:00.367576748Z][docker-desktop.ipc] 53aab103-docker-desktop-cli -> <HOME>/.docker/desktop/backend.sock BackendAPI
+[2025-09-20T06:16:00.373703696Z][docker-desktop.ipc] d486609a-docker-desktop-cli -> <HOME>/.docker/desktop/docker-api-proxy-control.sock proxyControl
+-------------------------------------------------------------------------------->8
+[2025-10-01T11:18:43.659656682Z][docker-desktop.ipc] 9d24545c-docker-desktop-cli -> <HOME>/.docker/desktop/backend.sock BackendAPI
+[2025-10-01T11:18:43.660577482Z][docker-desktop.ipc] dba44f63-docker-desktop-cli -> <HOME>/.docker/desktop/docker-api-proxy-control.sock proxyControl
+-------------------------------------------------------------------------------->8
+[2025-10-02T13:26:46.037932294Z][docker-desktop.ipc] 64e510e3-docker-desktop-cli -> <HOME>/.docker/desktop/backend.sock BackendAPI
+[2025-10-02T13:26:46.053134520Z][docker-desktop.ipc] 8b7a998b-docker-desktop-cli -> <HOME>/.docker/desktop/docker-api-proxy-control.sock proxyControl

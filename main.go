@@ -40,11 +40,13 @@ type notification struct {
 }
 
 type appConfig struct {
-	amqpURL  string
-	username string
-	password string
-	clientID string
-	topics   []string
+	amqpURL    string
+	username   string
+	password   string
+	clientID   string
+	topics     []string
+	maxRetries int
+	retryDelay time.Duration
 }
 
 type emailConfig struct {
@@ -56,6 +58,22 @@ type emailConfig struct {
 	recipients    []string
 	subjectPrefix string
 	enabled       bool
+	rateLimit     time.Duration
+	maxRetries    int
+	retryDelay    time.Duration
+}
+
+type emailQueue struct {
+	emails   chan emailRequest
+	config   emailConfig
+	lastSent time.Time
+	mutex    sync.Mutex
+}
+
+type emailRequest struct {
+	subject string
+	body    string
+	links   []string
 }
 
 type oauthConfig struct {
@@ -81,6 +99,45 @@ type tokenManager struct {
 	httpClient *http.Client
 }
 
+type circuitBreaker struct {
+	failures    int
+	lastFailure time.Time
+	threshold   int
+	timeout     time.Duration
+	mutex       sync.RWMutex
+}
+
+func newCircuitBreaker(threshold int, timeout time.Duration) *circuitBreaker {
+	return &circuitBreaker{
+		threshold: threshold,
+		timeout:   timeout,
+	}
+}
+
+func (cb *circuitBreaker) recordSuccess() {
+	cb.mutex.Lock()
+	defer cb.mutex.Unlock()
+	cb.failures = 0
+}
+
+func (cb *circuitBreaker) recordFailure() {
+	cb.mutex.Lock()
+	defer cb.mutex.Unlock()
+	cb.failures++
+	cb.lastFailure = time.Now()
+}
+
+func (cb *circuitBreaker) isOpen() bool {
+	cb.mutex.RLock()
+	defer cb.mutex.RUnlock()
+
+	if cb.failures < cb.threshold {
+		return false
+	}
+
+	return time.Since(cb.lastFailure) < cb.timeout
+}
+
 func readEmailConfig() emailConfig {
 	ec := emailConfig{
 		host:          strings.TrimSpace(os.Getenv("SMTP_HOST")),
@@ -89,6 +146,9 @@ func readEmailConfig() emailConfig {
 		password:      os.Getenv("SMTP_PASSWORD"),
 		from:          strings.TrimSpace(os.Getenv("MAIL_FROM")),
 		subjectPrefix: os.Getenv("MAIL_SUBJECT_PREFIX"),
+		rateLimit:     60 * time.Second, // Default 1 minute between emails
+		maxRetries:    3,
+		retryDelay:    5 * time.Minute, // 5 minutes between retries
 	}
 	to := strings.TrimSpace(os.Getenv("MAIL_TO"))
 	if to != "" {
@@ -105,6 +165,26 @@ func readEmailConfig() emailConfig {
 	}
 	// enable only if minimum required fields are present
 	ec.enabled = ec.host != "" && len(ec.recipients) > 0 && ec.from != ""
+
+	// Parse email configuration from environment
+	if rateLimitEnv := os.Getenv("EMAIL_RATE_LIMIT_SECONDS"); rateLimitEnv != "" {
+		if rateLimitSec, err := strconv.Atoi(rateLimitEnv); err == nil && rateLimitSec > 0 {
+			ec.rateLimit = time.Duration(rateLimitSec) * time.Second
+		}
+	}
+
+	if maxRetriesEnv := os.Getenv("EMAIL_MAX_RETRIES"); maxRetriesEnv != "" {
+		if maxRetries, err := strconv.Atoi(maxRetriesEnv); err == nil && maxRetries > 0 {
+			ec.maxRetries = maxRetries
+		}
+	}
+
+	if retryDelayEnv := os.Getenv("EMAIL_RETRY_DELAY_SECONDS"); retryDelayEnv != "" {
+		if retryDelaySec, err := strconv.Atoi(retryDelayEnv); err == nil && retryDelaySec > 0 {
+			ec.retryDelay = time.Duration(retryDelaySec) * time.Second
+		}
+	}
+
 	return ec
 }
 
@@ -187,6 +267,79 @@ func (tm *tokenManager) refreshToken() (string, error) {
 	return token.AccessToken, nil
 }
 
+func newEmailQueue(config emailConfig) *emailQueue {
+	eq := &emailQueue{
+		emails: make(chan emailRequest, 100), // Buffer up to 100 emails
+		config: config,
+	}
+
+	// Start the email worker
+	go eq.emailWorker()
+
+	return eq
+}
+
+func (eq *emailQueue) emailWorker() {
+	for req := range eq.emails {
+		// Rate limiting: ensure minimum time between emails
+		eq.mutex.Lock()
+		timeSinceLastSent := time.Since(eq.lastSent)
+		if timeSinceLastSent < eq.config.rateLimit {
+			waitTime := eq.config.rateLimit - timeSinceLastSent
+			eq.mutex.Unlock()
+			log.Printf("Rate limiting email, waiting %v before sending", waitTime)
+			time.Sleep(waitTime)
+			eq.mutex.Lock()
+		}
+		eq.mutex.Unlock()
+
+		// Send email with retry logic
+		success := false
+		for attempt := 0; attempt < eq.config.maxRetries && !success; attempt++ {
+			err := eq.sendEmailWithRetry(req.subject, req.body, req.links, attempt)
+			if err == nil {
+				success = true
+				eq.mutex.Lock()
+				eq.lastSent = time.Now()
+				eq.mutex.Unlock()
+				log.Printf("Email sent successfully: %s", req.subject)
+			} else {
+				log.Printf("Email send attempt %d failed: %v", attempt+1, err)
+				if attempt < eq.config.maxRetries-1 {
+					// Wait before retry with exponential backoff
+					backoff := eq.config.retryDelay * time.Duration(1<<attempt)
+					if backoff > 30*time.Minute {
+						backoff = 30 * time.Minute
+					}
+					log.Printf("Retrying email in %v", backoff)
+					time.Sleep(backoff)
+				}
+			}
+		}
+
+		if !success {
+			log.Printf("Failed to send email after %d attempts: %s", eq.config.maxRetries, req.subject)
+		}
+	}
+}
+
+func (eq *emailQueue) sendEmail(subject, body string, links []string) {
+	if !eq.config.enabled {
+		return
+	}
+
+	select {
+	case eq.emails <- emailRequest{subject: subject, body: body, links: links}:
+		// Email queued successfully
+	default:
+		log.Printf("Email queue full, dropping email: %s", subject)
+	}
+}
+
+func (eq *emailQueue) sendEmailWithRetry(subject, body string, links []string, attempt int) error {
+	return sendEmail(eq.config, subject, body, links)
+}
+
 func sendEmail(ec emailConfig, subject string, body string, links []string) error {
 	if !ec.enabled {
 		return nil
@@ -203,44 +356,79 @@ func sendEmail(ec emailConfig, subject string, body string, links []string) erro
 	}
 	message.SetHeader("Subject", subject)
 
-	// Build plain-text body with links (if any)
-	plainBody := body
+	// Add headers to avoid spam filters
+	message.SetHeader("X-Mailer", "Aviation Notification Service")
+	message.SetHeader("X-Priority", "3") // Normal priority
+	message.SetHeader("X-MSMail-Priority", "Normal")
+	message.SetHeader("Importance", "Normal")
+
+	// Build plain-text body with proper formatting to avoid spam filters
+	var plainBody strings.Builder
+	plainBody.WriteString("Aviation Notification Alert\n")
+	plainBody.WriteString("=============================\n\n")
+
 	if len(links) > 0 {
-		var b strings.Builder
-		b.WriteString("Links:\n")
-		for _, u := range links {
+		plainBody.WriteString("Related Links:\n")
+		for i, u := range links {
 			if strings.TrimSpace(u) == "" {
 				continue
 			}
-			b.WriteString("- ")
-			b.WriteString(u)
-			b.WriteString("\n")
+			plainBody.WriteString(fmt.Sprintf("%d. %s\n", i+1, u))
 		}
-		b.WriteString("\n")
-		b.WriteString(body)
-		plainBody = b.String()
+		plainBody.WriteString("\n")
 	}
-	message.SetBody("text/plain", plainBody)
 
-	// HTML alternative with clickable links
+	plainBody.WriteString("Notification Details:\n")
+	plainBody.WriteString("---------------------\n")
+	plainBody.WriteString(body)
+	plainBody.WriteString("\n\n---\n")
+	plainBody.WriteString("This is an automated notification from the Aviation Notification Service.\n")
+	plainBody.WriteString("Please do not reply to this email.\n")
+
+	message.SetBody("text/plain", plainBody.String())
+
+	// HTML alternative with proper structure to avoid spam filters
 	var htmlBody strings.Builder
+	htmlBody.WriteString("<!DOCTYPE html>\n<html>\n<head>\n")
+	htmlBody.WriteString("<meta charset=\"UTF-8\">\n")
+	htmlBody.WriteString("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n")
+	htmlBody.WriteString("<title>Aviation Notification</title>\n")
+	htmlBody.WriteString("</head>\n<body style=\"font-family: Arial, sans-serif; line-height: 1.6; color: #333;\">\n")
+	htmlBody.WriteString("<div style=\"max-width: 600px; margin: 0 auto; padding: 20px;\">\n")
+
+	htmlBody.WriteString("<h2 style=\"color: #2c5aa0; border-bottom: 2px solid #2c5aa0; padding-bottom: 10px;\">")
+	htmlBody.WriteString("Aviation Notification Alert")
+	htmlBody.WriteString("</h2>\n")
+
 	if len(links) > 0 {
-		htmlBody.WriteString("<ul>")
+		htmlBody.WriteString("<h3 style=\"color: #666;\">Related Links:</h3>\n<ul>\n")
 		for _, u := range links {
 			if strings.TrimSpace(u) == "" {
 				continue
 			}
 			htmlBody.WriteString("<li><a href=\"")
 			htmlBody.WriteString(html.EscapeString(u))
-			htmlBody.WriteString("\" target=\"_blank\" rel=\"noopener noreferrer\">")
+			htmlBody.WriteString("\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"color: #2c5aa0; text-decoration: none;\">")
 			htmlBody.WriteString(html.EscapeString(u))
-			htmlBody.WriteString("</a></li>")
+			htmlBody.WriteString("</a></li>\n")
 		}
-		htmlBody.WriteString("</ul>")
+		htmlBody.WriteString("</ul>\n")
 	}
-	htmlBody.WriteString("<pre>")
+
+	htmlBody.WriteString("<h3 style=\"color: #666;\">Notification Details:</h3>\n")
+	htmlBody.WriteString("<div style=\"background-color: #f5f5f5; padding: 15px; border-radius: 5px; border-left: 4px solid #2c5aa0;\">\n")
+	htmlBody.WriteString("<pre style=\"white-space: pre-wrap; font-family: 'Courier New', monospace; font-size: 12px;\">")
 	htmlBody.WriteString(html.EscapeString(body))
-	htmlBody.WriteString("</pre>")
+	htmlBody.WriteString("</pre>\n")
+	htmlBody.WriteString("</div>\n")
+
+	htmlBody.WriteString("<hr style=\"margin: 20px 0; border: none; border-top: 1px solid #ddd;\">\n")
+	htmlBody.WriteString("<p style=\"font-size: 12px; color: #666; text-align: center;\">")
+	htmlBody.WriteString("This is an automated notification from the Aviation Notification Service.<br>")
+	htmlBody.WriteString("Please do not reply to this email.")
+	htmlBody.WriteString("</p>\n")
+
+	htmlBody.WriteString("</div>\n</body>\n</html>")
 	message.AddAlternative("text/html", htmlBody.String())
 
 	// Parse port to int
@@ -314,10 +502,12 @@ func useProxyLinks() bool {
 
 func readConfig() (appConfig, error) {
 	cfg := appConfig{
-		amqpURL:  firstNonEmpty(os.Getenv("AMQP_URL"), "amqps://aviation-notifications.service.metoffice.gov.uk"),
-		username: firstNonEmpty(os.Getenv("AMQP_USERNAME"), "subscriber"),
-		password: firstNonEmpty(os.Getenv("AMQP_PASSWORD"), "PUBLICACCESS"),
-		clientID: os.Getenv("AMQP_CLIENT_ID"),
+		amqpURL:    firstNonEmpty(os.Getenv("AMQP_URL"), "amqps://aviation-notifications.service.metoffice.gov.uk"),
+		username:   firstNonEmpty(os.Getenv("AMQP_USERNAME"), "subscriber"),
+		password:   firstNonEmpty(os.Getenv("AMQP_PASSWORD"), "PUBLICACCESS"),
+		clientID:   os.Getenv("AMQP_CLIENT_ID"),
+		maxRetries: 5,
+		retryDelay: 30 * time.Second,
 	}
 	topicsEnv := os.Getenv("AMQP_TOPICS")
 	if topicsEnv == "" {
@@ -341,6 +531,20 @@ func readConfig() (appConfig, error) {
 	if cfg.clientID == "" {
 		return cfg, errors.New("AMQP_CLIENT_ID is required (unique per subscriber)")
 	}
+
+	// Parse retry configuration from environment
+	if maxRetriesEnv := os.Getenv("AMQP_MAX_RETRIES"); maxRetriesEnv != "" {
+		if maxRetries, err := strconv.Atoi(maxRetriesEnv); err == nil && maxRetries > 0 {
+			cfg.maxRetries = maxRetries
+		}
+	}
+
+	if retryDelayEnv := os.Getenv("AMQP_RETRY_DELAY_SECONDS"); retryDelayEnv != "" {
+		if retryDelaySec, err := strconv.Atoi(retryDelayEnv); err == nil && retryDelaySec > 0 {
+			cfg.retryDelay = time.Duration(retryDelaySec) * time.Second
+		}
+	}
+
 	return cfg, nil
 }
 
@@ -360,6 +564,13 @@ func main() {
 	}
 	emailCfg := readEmailConfig()
 	oauthCfg := readOAuthConfig()
+
+	// Initialize email queue if email is enabled
+	var emailQueue *emailQueue
+	if emailCfg.enabled {
+		emailQueue = newEmailQueue(emailCfg)
+		log.Printf("Email queue initialized with rate limit: %v, max retries: %d", emailCfg.rateLimit, emailCfg.maxRetries)
+	}
 
 	var tokenMgr *tokenManager
 	if oauthCfg.enabled {
@@ -460,6 +671,8 @@ func main() {
 		SASLType:    amqp.SASLTypePlain(cfg.username, cfg.password),
 		ContainerID: cfg.clientID,
 		TLSConfig:   tlsConfig,
+		// Add keep-alive to help detect connection issues sooner
+		IdleTimeout: 60 * time.Second,
 	}
 
 	log.Printf("Connecting to %s as %s (clientID=%s)\n", cfg.amqpURL, cfg.username, cfg.clientID)
@@ -468,6 +681,58 @@ func main() {
 		log.Fatalf("dial: %v", err)
 	}
 	defer client.Close()
+
+	// Start connection monitoring and heartbeat goroutine
+	go func() {
+		healthTicker := time.NewTicker(300 * time.Second)
+		heartbeatTicker := time.NewTicker(310 * time.Second) // Send heartbeat every 610 seconds
+		defer healthTicker.Stop()
+		defer heartbeatTicker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-healthTicker.C:
+				// Check if connection is still alive by trying to create a temporary session
+				tempCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				tempSession, err := client.NewSession(tempCtx, nil)
+				cancel()
+
+				if err != nil {
+					log.Printf("Connection health check failed: %v", err)
+				} else {
+					tempSession.Close(context.Background())
+					log.Printf("Connection health check passed")
+				}
+			case <-heartbeatTicker.C:
+				// Send a heartbeat to keep the connection alive
+				// This is done by creating a temporary sender and sending a ping-like message
+				tempCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				tempSession, err := client.NewSession(tempCtx, nil)
+				if err != nil {
+					log.Printf("Heartbeat session creation failed: %v", err)
+					cancel()
+					continue
+				}
+
+				// Create a temporary sender to a dummy topic to trigger network activity
+				tempSender, err := tempSession.NewSender(tempCtx, "temp://heartbeat", nil)
+				if err != nil {
+					log.Printf("Heartbeat sender creation failed: %v", err)
+					tempSession.Close(context.Background())
+					cancel()
+					continue
+				}
+
+				// Close the sender and session - this creates network activity that serves as heartbeat
+				tempSender.Close(context.Background())
+				tempSession.Close(context.Background())
+				cancel()
+				log.Printf("Heartbeat sent successfully")
+			}
+		}
+	}()
 
 	session, err := client.NewSession(ctx, nil)
 	if err != nil {
@@ -491,11 +756,26 @@ func main() {
 	for _, rp := range receivers {
 		rp := rp
 		go func() {
+			consecutiveErrors := 0
+			maxConsecutiveErrors := 10
+			circuitBreaker := newCircuitBreaker(cfg.maxRetries, cfg.retryDelay) // Use config values
+
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				default:
+				}
+
+				// Check circuit breaker before attempting to receive
+				if circuitBreaker.isOpen() {
+					log.Printf("Circuit breaker open for %s, waiting before retry", rp.topic)
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(10 * time.Second):
+						continue
+					}
 				}
 
 				// Block until a message or context cancellation
@@ -504,9 +784,68 @@ func main() {
 					if ctx.Err() != nil {
 						return
 					}
-					log.Printf("receive(%s) error: %v\n", rp.topic, err)
+
+					consecutiveErrors++
+					circuitBreaker.recordFailure()
+					log.Printf("receive(%s) error (attempt %d/%d): %v\n", rp.topic, consecutiveErrors, maxConsecutiveErrors, err)
+
+					// If too many consecutive errors, back off longer
+					if consecutiveErrors >= maxConsecutiveErrors {
+						log.Printf("too many consecutive errors for %s, backing off for 60 seconds", rp.topic)
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(60 * time.Second):
+						}
+						consecutiveErrors = 0 // reset counter after long backoff
+					}
+
+					// If the receiver link was closed by the broker (e.g., idle timeout),
+					// Receive may return EOF. Try to recreate the receiver with backoff.
+					if errors.Is(err, io.EOF) {
+						log.Printf("EOF detected for %s, attempting to recreate receiver", rp.topic)
+						_ = rp.receiver.Close(context.Background())
+
+						var newRecv *amqp.Receiver
+						var recreateErr error
+						for attempt := 0; attempt < cfg.maxRetries; attempt++ {
+							select {
+							case <-ctx.Done():
+								return
+							default:
+							}
+							newRecv, recreateErr = session.NewReceiver(ctx, rp.topic, nil)
+							if recreateErr == nil {
+								rp.receiver = newRecv
+								log.Printf("receiver(%s) successfully recreated after EOF (attempt %d)", rp.topic, attempt+1)
+								consecutiveErrors = 0          // reset on successful recreation
+								circuitBreaker.recordSuccess() // record success in circuit breaker
+								break
+							}
+							backoff := time.Duration(1<<attempt) * time.Second
+							if backoff > 30*time.Second {
+								backoff = 30 * time.Second
+							}
+							log.Printf("receiver(%s) recreate failed (attempt %d): %v; retrying in %s\n", rp.topic, attempt+1, recreateErr, backoff)
+							time.Sleep(backoff)
+						}
+						if recreateErr != nil {
+							log.Printf("failed to recreate receiver for %s after %d attempts, will retry on next iteration", rp.topic, cfg.maxRetries)
+							// Give up for now; next loop iteration will try Receive again and hit error
+							continue
+						}
+						// Successfully recreated; continue to next iteration to Receive again
+						continue
+					}
+
+					// For other errors, add a small delay before retrying
+					time.Sleep(time.Duration(consecutiveErrors) * time.Second)
 					continue
 				}
+
+				// Reset error counter and record success on successful message receipt
+				consecutiveErrors = 0
+				circuitBreaker.recordSuccess()
 
 				// capture raw JSON
 				var raw []byte
@@ -553,7 +892,7 @@ func main() {
 				}
 
 				// email if configured
-				if emailCfg.enabled && prettyBody != "" {
+				if emailCfg.enabled && prettyBody != "" && emailQueue != nil {
 					subj := fmt.Sprintf("%s %s", strings.TrimPrefix(rp.topic, "topic://"), n.ID)
 					// collect links and build either proxy or redirect URLs
 					var linkURLs []string
@@ -567,11 +906,8 @@ func main() {
 							linkURLs = append(linkURLs, makeRedirectURL(l.Href))
 						}
 					}
-					go func(subject, body string, links []string) {
-						if err := sendEmail(emailCfg, subject, body, links); err != nil {
-							log.Printf("email error: %v\n", err)
-						}
-					}(subj, prettyBody, linkURLs)
+					// Queue email for sending (non-blocking)
+					emailQueue.sendEmail(subj, prettyBody, linkURLs)
 				}
 
 				_ = rp.receiver.AcceptMessage(context.Background(), msg)
